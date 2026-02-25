@@ -52,7 +52,7 @@ class EKFService {
   EKFState _state = EKFState();
   List<List<double>> _P = List.generate(6, (i) => List.filled(6, 0.0)); // Covariance matrix
   
-  MadgwickAHRS _ahrs = MadgwickAHRS();
+  MadgwickAHRS _ahrs = MadgwickAHRS()..sampleFreq = 50.0;
   
   // Process noise covariance
   final List<List<double>> Q = [
@@ -113,16 +113,21 @@ class EKFService {
       // Transform accelerations to vehicle frame using AHRS
       final euler = _ahrs.getEuler();
       final yaw = euler[0];
+      final pitch = euler[1];
       final cosYaw = cos(yaw);
       final sinYaw = sin(yaw);
-      
-      // Assuming phone forward is +Y, right is +X
-      // Vehicle forward +X, right +Y
-      final accelVehicleX = data.accelX! * cosYaw - data.accelY! * sinYaw;
-      final accelVehicleY = data.accelX! * sinYaw + data.accelY! * cosYaw;
+      final cosPitch = cos(pitch);
 
-      // Store for output (simple low-pass to reduce noise).
-      const alpha = 0.2;
+      // Project accelerations into horizontal plane, then rotate by yaw.
+      // This removes any residual tilt effect from the readings.
+      final ax = data.accelX!;
+      final ay = data.accelY!;
+
+      final accelVehicleX = (ax * cosYaw - ay * sinYaw) * cosPitch;
+      final accelVehicleY = (ax * sinYaw + ay * cosYaw) * cosPitch;
+
+      // Low-pass filter to reduce noise.
+      const alpha = 0.15;
       _lastAxVehicle = (1 - alpha) * _lastAxVehicle + alpha * accelVehicleX;
       _lastAyVehicle = (1 - alpha) * _lastAyVehicle + alpha * accelVehicleY;
       

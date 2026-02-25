@@ -35,12 +35,13 @@ class ApiConfig {
   
   static String get apiBaseUrl => '$baseUrl$apiVersion';
   
-  // Endpoints
+  // Endpoints  (trailing slashes match FastAPI router definitions
+  // and avoid 307 redirects that can strip auth headers).
   static const String register = '/auth/register';
   static const String login = '/auth/login';
   static const String profile = '/users/profile';
   static const String uploadTrip = '/trips/upload';
-  static const String getTrips = '/trips';
+  static const String getTrips = '/trips/';
   static const String getTrip = '/trips';
   static const String getReport = '/reports';
   static const String getTrends = '/reports/analytics/trends';

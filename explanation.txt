@@ -1,0 +1,760 @@
+================================================================================
+                    STEERMATE — COMPLETE PROJECT EXPLANATION
+================================================================================
+
+1. WHAT IS STEERMATE?
+---------------------
+SteerMate is a smartphone-only Advanced Driver Assistance System (ADAS).
+It detects unsafe driving behaviors — hard braking, harsh acceleration,
+unsafe cornering, and overspeeding — using on-device sensor fusion and
+machine learning. It alerts the driver in real-time during a trip, then
+generates post-trip analytics and recommendations via a backend server.
+
+Tech stack:
+  • Mobile App    — Flutter / Dart
+  • Backend API   — FastAPI / Python
+  • Database      — PostgreSQL (production), SQLite (development)
+  • ML Model      — TFLite (YOLOv8-based traffic sign classifier)
+  • Deployment    — Docker Compose, Render, Railway
+
+
+================================================================================
+2. HIGH-LEVEL ARCHITECTURE
+================================================================================
+
+  ┌──────────────────────────────────────────────────────────┐
+  │                   Smartphone (Flutter)                   │
+  │                                                          │
+  │  GPS + Accel + Gyro + Mag ──► Sensor Service (50 Hz)     │
+  │                                     │                    │
+  │                              ┌──────┴──────┐             │
+  │                              ▼             ▼             │
+  │                     Madgwick AHRS    EKF Service          │
+  │                     (orientation)   (sensor fusion)       │
+  │                              │             │             │
+  │                              └──────┬──────┘             │
+  │                                     ▼                    │
+  │  Camera ──► ML Service ──► Alert Service (event detect)  │
+  │       (TFLite inference)           │                     │
+  │                                    ▼                     │
+  │                            Trip Logger Service           │
+  │                                    │                     │
+  └────────────────────────────────────┼─────────────────────┘
+                                       │ Upload JSON
+                                       ▼
+                    ┌──────────────────────────────────┐
+                    │       Backend (FastAPI)           │
+                    │  JWT Auth │ Trip Storage │ Reports│
+                    │              │                    │
+                    │              ▼                    │
+                    │         PostgreSQL DB             │
+                    └──────────────────────────────────┘
+
+
+================================================================================
+3. DATA FLOW — END TO END
+================================================================================
+
+1. User taps "Start Trip" on the app.
+2. SensorService starts collecting GPS, accelerometer, gyroscope,
+   magnetometer at 50 Hz. CameraService starts streaming frames at ~2 FPS.
+3. Every 20ms:
+   a. Raw sensor data is fed into the Madgwick AHRS to get phone orientation.
+   b. The EKF fuses GPS + oriented-IMU data into a clean state estimate
+      (position, velocity, acceleration).
+   c. AlertService checks EKF output against thresholds for unsafe events.
+   d. If a threshold is exceeded for the required duration, an alert fires
+      (vibration + sound) and the event is logged.
+4. Every 1.5 seconds:
+   a. A camera frame (YUV420) is converted to RGB, rotated 90° (landscape
+      to portrait), resized to the model's input size (read dynamically
+      from the TFLite interpreter — currently 320×320), and optionally
+      normalized to [0,1] (for float32 models) or kept as [0-255]
+      (for int8/uint8 quantized models).
+   b. The tensor is passed through the TFLite YOLOv8 model.
+   c. If a traffic sign is detected with confidence > 0.5, the speed limit
+      is updated and the detection is logged.
+5. User taps "End Trip".
+6. TripLoggerService computes summary metrics (distance, avg/max speed,
+   duration, unsafe event count).
+7. Trip data (summary + events + sign detections) is serialized to JSON
+   and uploaded to the backend via POST /api/v1/trips/upload.
+8. Backend stores the trip in PostgreSQL.
+9. App fetches the trip report from GET /api/v1/reports/{trip_id} and
+   displays it (summary, events, recommendations).
+
+
+================================================================================
+4. BACKEND — FASTAPI (backend/)
+================================================================================
+
+4.1  ENTRY POINT
+    • backend/main.py
+        - Runs the Uvicorn ASGI server
+        - Reads host/port from config (default 0.0.0.0:8000)
+
+    • backend/app/main.py
+        - Creates the FastAPI application
+        - Lifespan handler auto-creates DB tables on startup
+        - Adds CORS middleware (configurable origins)
+        - Mounts four API routers under /api/v1/
+        - Health check endpoint at /health
+
+4.2  CORE MODULE (app/core/)
+
+    config.py
+        - Uses pydantic-settings to load configuration from environment
+          variables or a .env file
+        - Settings: DATABASE_URL, JWT_SECRET_KEY, JWT_ALGORITHM,
+          JWT_ACCESS_TOKEN_EXPIRE_MINUTES (default 1440 = 24h),
+          API_HOST, API_PORT, CORS_ORIGINS
+
+    database.py
+        - Creates an async SQLAlchemy engine and session factory
+        - Supports both SQLite (dev) and PostgreSQL (prod)
+        - get_db() is a dependency that yields an async session
+
+    dependencies.py
+        - get_current_user() extracts the Bearer token from the
+          Authorization header, decodes the JWT, looks up the User
+          from the database, and returns it. Used as a FastAPI Depends()
+          on protected endpoints.
+
+4.3  DATABASE MODELS (app/models/)
+
+    User (users table)
+        - id (PK), email (unique, indexed), password_hash, name, created_at
+
+    Trip (trips table)
+        - id (PK), user_id (FK → users), start_time, end_time,
+          duration_seconds, distance_m, avg_speed_m_s, max_speed_m_s,
+          unsafe_events, created_at
+        - Has one-to-many relationships to TripEvent and SignDetection
+          (cascade delete-orphan)
+
+    TripEvent (trip_events table)
+        - id (PK), trip_id (FK → trips), event_type (string: hard_brake /
+          overspeed / harsh_accel / unsafe_curve), timestamp, lat, lon,
+          speed_m_s, accel_m_s2
+
+    SignDetection (sign_detections table)
+        - id (PK), trip_id (FK → trips), ts (timestamp), class_name,
+          confidence, bbox (JSON column)
+
+4.4  PYDANTIC SCHEMAS (app/schemas/)
+
+    user.py — UserCreate, UserResponse, Token, LoginRequest
+    trip.py — TripCreate (contains nested lists of TripEventCreate and
+              SignDetectionCreate), TripResponse (with nested responses)
+    These schemas validate input/output and serialize ORM objects.
+
+4.5  API ENDPOINTS (app/api/v1/)
+
+    auth.py — Authentication
+        POST /api/v1/auth/register
+            - Checks if email already exists
+            - Hashes password with PBKDF2-SHA256 (truncated to 72 chars)
+            - Creates User record
+            - Returns UserResponse
+
+        POST /api/v1/auth/login
+            - Verifies email + password
+            - Creates JWT token: payload = {sub: user_id, exp: now+24h}
+            - Signs with HS256 algorithm
+            - Returns {access_token, token_type: "bearer"}
+
+    trips.py — Trip CRUD
+        POST /api/v1/trips/upload (protected)
+            - Receives full trip data (summary + events + sign detections)
+            - Creates Trip, TripEvent, and SignDetection records in one
+              transaction
+            - Uses selectinload to eagerly load relations before returning
+
+        GET /api/v1/trips/ (protected)
+            - Lists user's trips, paginated (skip/limit), newest first
+
+        GET /api/v1/trips/{trip_id} (protected)
+            - Returns single trip with events and sign detections
+
+    reports.py — Analytics & Reports
+        GET /api/v1/reports/{trip_id} (protected)
+            - Generates a report containing:
+              * Summary: distance (km), avg/max speed (km/h), duration,
+                unsafe events count
+              * Events list with location and speed
+              * Sign detections with confidence
+              * Event breakdown (count per event type)
+              * Recommendations (rule-based — see Section 7)
+
+        GET /api/v1/reports/analytics/trends (protected)
+            - Aggregated trends over the last N trips: total trips,
+              average unsafe events, total distance
+
+        POST /api/v1/reports/predict_sign (protected)
+            - Server-side sign prediction endpoint
+            - Currently uses dummy random predictions (placeholder)
+
+    users.py — User Profile
+        GET /api/v1/users/profile (protected)
+            - Returns the authenticated user's profile
+
+4.6  ML SCRIPTS (ml/scripts/)
+
+    download_sign_model.py
+        - Downloads YOLOv8n base model from Ultralytics GitHub releases
+        - Intended workflow: download → fine-tune on GTSRB/GTSDB dataset
+          → export to TFLite → place in mobile/assets/models/
+
+4.7  TESTS (tests/)
+
+    test_auth.py   — Async tests for register and login using httpx
+    test_trips.py  — Tests trip upload with auth token
+
+
+================================================================================
+5. MOBILE APP — FLUTTER (mobile/)
+================================================================================
+
+5.1  APP ENTRY (lib/main.dart)
+    - Initializes StorageService (SharedPreferences + SecureStorage)
+    - Initializes ApiService (Dio HTTP client with interceptors)
+    - Wraps app in MultiProvider with AuthProvider and TripProvider
+    - AuthWrapper: shows LoginScreen if not authenticated, HomeScreen if
+      authenticated
+
+5.2  CONFIG (lib/config/)
+
+    api_config.dart
+        - Base URL configurable via --dart-define=API_BASE_URL=...
+        - Default: http://10.0.2.2:8000 (Android emulator loopback)
+        - Normalizes URL (adds http:// if missing, strips trailing slashes)
+        - Defines all endpoint paths as constants
+
+5.3  SERVICES — CORE LOGIC (lib/services/)
+
+    sensor_service.dart — Raw Sensor Collection
+        - SensorData class: timestamp + nullable GPS (lat, lon, speed,
+          heading) + accelerometer (x,y,z) + gyroscope (x,y,z) +
+          magnetometer (x,y,z)
+        - Subscribes to platform sensor streams individually
+        - GPS uses high accuracy, 5m distance filter
+        - Timer emits fused snapshots at 50 Hz by combining the latest
+          reading from each sensor
+
+    ahrs_service.dart — Madgwick AHRS Algorithm (see Section 6.1)
+        - Quaternion class with multiply, conjugate, normalize, toEuler
+        - MadgwickAHRS class: maintains orientation quaternion, applies
+          gradient descent correction using accel+mag, integrates gyro
+
+    ekf_service.dart — Extended Kalman Filter (see Section 6.2)
+        - EKFState: [px, py, vx, vy, bax, bay]
+        - processSensorData(): AHRS update → predict → update → output
+        - _predict(): bias removal, kinematic equations, covariance update
+        - _update(): lat/lon → meters conversion, innovation, Kalman gain
+
+    alert_service.dart — Unsafe Driving Detection (see Section 6.3)
+        - Four alert types: hardBrake, harshAccel, unsafeCurve, overspeed
+        - Sustained-duration + cooldown logic
+        - Haptic vibration and system sound feedback
+
+    ml_service.dart — Traffic Sign Recognition (see Section 6.4)
+        - TFLite interpreter loading with dynamic shape introspection
+        - Detects model input type (float32 vs int8/uint8) automatically
+        - YUV420 → RGB → rotate 90° → resize → inference → parse
+        - 43 GTSRB classes (speed limits, warnings, regulatory, direction)
+        - Output parser handles both YOLOv8 native [1, features, detections]
+          and TFLite-transposed [1, detections, features] output formats
+        - Confidence threshold 0.5
+        - extractSpeedLimit() parses speed_limit_XX class names,
+          returns 0 for end_speed_limit_80 / end_all_limits (clears limit)
+
+    camera_service.dart — Camera Management
+        - Initializes back camera, LOW resolution, YUV420 format
+        - Disposes any previous controller before re-init to avoid errors
+        - Streams frames to MLService at ~0.67 FPS (1500ms throttle)
+        - Guards against concurrent processing
+
+    trip_logger_service.dart — Trip Data Aggregation
+        - TripData accumulates EKF outputs, alerts, sign detections
+        - Computes: distanceM (sum of Euclidean segment distances),
+          avgSpeedMs, maxSpeedMs, durationSeconds, unsafeEventsCount
+        - tripToJson() serializes to match backend TripCreate schema
+
+    api_service.dart — HTTP Client
+        - Dio-based with interceptors:
+          * Attaches JWT Bearer token from secure storage
+          * Handles 401 by clearing credentials
+          * Retries transient errors (timeouts, 5xx, 408, 429) with
+            exponential backoff: delay = 300ms × 2^attempt, max 1 retry
+        - Methods for all API endpoints
+
+    storage_service.dart — Persistent Storage
+        - JWT token stored in flutter_secure_storage (encrypted)
+        - User ID and email stored in SharedPreferences
+
+    settings_service.dart — User Preferences
+        - Persists alert thresholds and haptics/audio toggles via
+          SharedPreferences
+
+5.4  PROVIDERS — STATE MANAGEMENT (lib/providers/)
+
+    auth_provider.dart
+        - Manages: isAuthenticated, token, userId, email, errorMessage
+        - On construction, tries to restore session from stored token
+          (validates against /profile endpoint, falls back to cached data
+          if offline)
+        - register() auto-logs in on success
+        - login() stores token, fetches profile
+        - logout() clears all stored data
+
+    trip_provider.dart
+        - Manages: isTripActive flag, trips list
+        - loadTrips() fetches from API
+        - getTrip() and getReport() fetch individual resources
+
+5.5  SCREENS — UI LAYER (lib/screens/)
+
+    auth/login_screen.dart
+        - Email + password form with validation
+        - Autofill hints, password visibility toggle
+        - Shows error messages via SnackBar
+
+    auth/register_screen.dart
+        - Name (optional) + email + password + confirm password
+        - Auto-login after successful registration
+
+    home/home_screen.dart
+        - Bottom navigation bar with 3 tabs: Drive, Trips, Settings
+        - Uses IndexedStack to preserve tab state
+        - Logout button in app bar
+
+    trip/trip_active_screen.dart — THE MAIN DRIVING SCREEN
+        - Start/Stop Trip button (centered, green/red)
+        - Live speedometer (circular display showing km/h)
+        - Speed limit dropdown: matches GTSRB values
+          (None, 20, 30, 50, 60, 70, 80, 100, 120)
+        - Speed limit auto-updated when model detects a speed_limit sign;
+          cleared when model detects end_speed_limit_80 or end_all_limits
+        - Detected Sign card: shows the last detected traffic sign name
+          (replaces the live camera preview — no camera feed shown)
+        - Sensor stats card: accelerometer X/Y/Z (m/s²) and
+          gyroscope X/Y/Z (rad/s) displayed in rows
+        - Unsafe events counter
+        - Real-time alerts via red SnackBars
+        - Orchestrates all services:
+          1. Start: sensor → EKF → alert pipeline + camera → ML pipeline
+          2. Stop: cancel streams, compute metrics, upload trip, navigate
+             to report screen
+
+    trip/trip_report_screen.dart
+        - Fetches report from backend
+        - Displays: summary card (distance, duration, speeds, events),
+          events list with icons and timestamps, recommendations
+
+    trips/trips_list_screen.dart
+        - Pull-to-refresh list of past trips
+        - Each card shows date, distance, unsafe event count
+        - Tap navigates to trip report
+
+    settings/settings_screen.dart
+        - User profile display
+        - Sliders for 4 alert thresholds:
+          * Hard brake (2.0–8.0 m/s²)
+          * Harsh acceleration (2.0–8.0 m/s²)
+          * Unsafe curve (1.5–4.0 m/s²)
+          * Overspeed margin (0–20 km/h)
+        - Toggle switches for haptic feedback and audio alerts
+        - About dialog
+
+
+================================================================================
+6. ALGORITHMS — DETAILED EXPLANATIONS
+================================================================================
+
+6.1  MADGWICK AHRS (Attitude and Heading Reference System)
+     File: mobile/lib/services/ahrs_service.dart
+
+     PURPOSE: Estimate the phone's 3D orientation from raw gyroscope,
+     accelerometer, and magnetometer readings.
+
+     HOW IT WORKS:
+
+     a) Quaternion Representation
+        - Orientation is stored as a quaternion q = (w, x, y, z)
+        - Quaternions avoid gimbal lock (a problem with Euler angles)
+        - Operations: multiply, conjugate, normalize, convert to Euler
+
+     b) Gyroscope Integration
+        - Gyroscope gives angular velocity (rad/s)
+        - Rate of quaternion change:
+            qDot1 = 0.5 × (-q.x×gx - q.y×gy - q.z×gz)
+            qDot2 = 0.5 × ( q.w×gx + q.y×gz - q.z×gy)
+            qDot3 = 0.5 × ( q.w×gy - q.x×gz + q.z×gx)
+            qDot4 = 0.5 × ( q.w×gz + q.x×gy - q.y×gx)
+        - This is the quaternion multiplication: qDot = 0.5 × q ⊗ ω
+
+     c) Gradient Descent Correction
+        - Gyroscopes drift over time (accumulate error)
+        - Accelerometer tells us "which way is down" (gravity vector)
+        - Magnetometer tells us "which way is north" (Earth's field)
+        - The algorithm computes an error gradient using these references:
+          * Normalize accel and mag readings
+          * Compute Earth's magnetic field reference direction
+          * Calculate corrective step s0..s3 via gradient descent
+          * Normalize the corrective step
+        - The correction is applied with a tuning parameter beta = 0.1:
+            qDot -= beta × s
+        - Higher beta = trusts accel/mag more (less drift, more noise)
+        - Lower beta = trusts gyro more (smoother, more drift)
+
+     d) Integration & Normalization
+        - q += qDot × (1/sampleFreq)
+        - Normalize quaternion to unit length
+
+     e) Output
+        - getEuler() converts quaternion to [yaw, pitch, roll] in radians
+        - Yaw is used by the EKF to orient accelerations to vehicle frame
+
+     WHY THIS ALGORITHM:
+        The Madgwick filter is computationally efficient (no matrix
+        inversions), runs well on mobile devices, and provides accurate
+        orientation by fusing all three sensors.
+
+
+6.2  EXTENDED KALMAN FILTER (EKF)
+     File: mobile/lib/services/ekf_service.dart
+
+     PURPOSE: Fuse GPS (accurate but slow, ~1 Hz) with IMU accelerometer
+     (fast at 50 Hz but drifts) to produce smooth, accurate estimates of
+     position, velocity, and acceleration.
+
+     STATE VECTOR (6 elements):
+        x = [px, py, vx, vy, bax, bay]
+        - px, py: position in local meters (east, north)
+        - vx, vy: velocity in m/s
+        - bax, bay: accelerometer bias in m/s²
+
+     PREDICT STEP (every 20ms, when IMU data is available):
+        1. Get yaw angle from Madgwick AHRS
+        2. Rotate phone accelerations to vehicle frame:
+             accelVehicleX = accelX×cos(yaw) - accelY×sin(yaw)
+             accelVehicleY = accelX×sin(yaw) + accelY×cos(yaw)
+        3. Apply low-pass filter (alpha=0.2) to reduce noise
+        4. Remove accelerometer bias:
+             ax = accelVehicleX - bax
+             ay = accelVehicleY - bay
+        5. Kinematic equations:
+             px += vx×dt + 0.5×ax×dt²
+             py += vy×dt + 0.5×ay×dt²
+             vx += ax×dt
+             vy += ay×dt
+        6. Update covariance: P += Q×dt
+           Process noise Q: 0.1 for position, 0.5 for velocity, 1e-4 for bias
+
+     UPDATE STEP (when GPS data is available, ~1 Hz):
+        1. Convert lat/lon to local meters using equirectangular projection:
+             gpsX = Δlon × cos(lat₀) × 6,378,137
+             gpsY = Δlat × 6,378,137
+           (First GPS fix becomes the origin)
+        2. Decompose GPS speed+heading into velocity components:
+             gpsVx = speed × sin(heading)
+             gpsVy = speed × cos(heading)
+        3. Compute innovations (measurement minus prediction):
+             yx = gpsX - px
+             yy = gpsY - py
+             yvx = gpsVx - vx
+             yvy = gpsVy - vy
+        4. Apply simplified Kalman gains:
+             Kpos = 0.2 (position)
+             Kvel = 0.3 (velocity)
+        5. Correct state:
+             px += Kpos × yx
+             py += Kpos × yy
+             vx += Kvel × yvx
+             vy += Kvel × yvy
+
+     OUTPUT:
+        EKFOutput contains: timestamp, px, py, vx, vy, speed (magnitude),
+        accelLong (forward/backward), accelLat (left/right)
+
+     WHY EKF:
+        GPS alone is noisy and slow (1 Hz). Accelerometer alone drifts.
+        The EKF optimally combines both: IMU data predicts between GPS
+        fixes, and GPS corrections prevent drift.
+
+
+6.3  ALERT DETECTION ALGORITHM
+     File: mobile/lib/services/alert_service.dart
+
+     PURPOSE: Detect four types of unsafe driving events from the fused
+     EKF output.
+
+     EVENTS AND THRESHOLDS:
+        ┌──────────────────┬────────────────────────────┬───────────┬──────────┐
+        │ Event            │ Condition                  │ Threshold │ Min Dur. │
+        ├──────────────────┼────────────────────────────┼───────────┼──────────┤
+        │ Hard Brake       │ accelLong < -threshold     │ 4.0 m/s²  │ 500ms    │
+        │ Harsh Accel      │ accelLong > threshold      │ 4.0 m/s²  │ 400ms    │
+        │ Unsafe Curve     │ |accelLat| > threshold     │ 2.5 m/s²  │ 400ms    │
+        │ Overspeed        │ speed > limit + margin     │ 5.0 km/h  │ 800ms    │
+        └──────────────────┴────────────────────────────┴───────────┴──────────┘
+
+     FALSE-POSITIVE REDUCTION:
+        a) Speed gate: All events ignored when speed < 8 km/h
+           (prevents false alerts at standstill from phone movements)
+        b) Sustained duration: The threshold condition must be continuously
+           met for the minimum duration before triggering
+           - Tracks start time when condition first met
+           - Only triggers if (now - start) >= minDuration
+           - Resets start time if condition breaks
+        c) Cooldown: 2-second cooldown between consecutive alerts of same type
+           (prevents alert spam)
+
+     ALERT DELIVERY:
+        - AlertEvent emitted on stream (for logging by TripLogger)
+        - Haptic vibration (200ms pulse) if enabled in settings
+        - System alert sound if enabled in settings
+
+     All thresholds are user-configurable via the Settings screen.
+
+
+6.4  TFLITE TRAFFIC SIGN RECOGNITION
+     File: mobile/lib/services/ml_service.dart
+
+     PURPOSE: Detect and classify traffic signs from camera frames using
+     a YOLOv8n-based model trained on the GTSRB dataset (43 classes).
+
+     MODEL LOADING:
+        - Model file: assets/models/traffic_sign_model.tflite
+        - Input size read dynamically from interpreter tensor shape
+          (currently 320×320, but adapts to any model)
+        - Input tensor type detected: float32 or uint8/int8
+        - Output shape read dynamically (e.g. [1, 47, 2100])
+
+     43 GTSRB CLASSES:
+        Speed limits:  20, 30, 50, 60, 70, 80, 100, 120, end_80, end_all
+        Prohibitions:  no_passing, no_vehicles, no_entry, 3.5t_prohibited
+        Warnings:      general_caution, dangerous_curve_L/R, double_curve,
+                       bumpy_road, slippery_road, road_narrows, road_work,
+                       traffic_signals, pedestrians, children/bicycles
+                       crossing, ice_snow, wild_animals
+        Directions:    turn_right/left, ahead_only, straight_or_R/L,
+                       keep_right/left, roundabout
+        End signs:     end_speed_limit_80, end_all_limits,
+                       end_no_passing, end_no_passing_3.5t
+        Priority:      priority_road, right_of_way, yield, stop
+
+     PIPELINE:
+        1. CAMERA → CameraImage in YUV420 format
+        2. YUV420 → RGB CONVERSION:
+             R = Y + 1.402 × (V - 128)
+             G = Y - 0.344136 × (U - 128) - 0.714136 × (V - 128)
+             B = Y + 1.772 × (U - 128)
+           with proper handling of plane strides and 4:2:0 subsampling
+        3. ROTATE 90° clockwise — Android camera delivers landscape frames
+           but the model was trained on upright GTSRB images
+        4. RESIZE to model input size (dynamically read, e.g. 320×320)
+        5. TYPE HANDLING:
+           - Float32 model: normalize pixels to [0.0, 1.0]
+           - Int8/Uint8 model: keep raw [0, 255] values
+        6. INFERENCE: Run through TFLite interpreter
+           - Input:  [1, H, W, 3] tensor (float32 or uint8)
+           - Output: [1, 47, 2100] (YOLOv8 format)
+        7. OUTPUT PARSING (handles two YOLOv8 tensor layouts):
+           a) Native format: [1, features, detections]
+              → output[0][4+classIdx][detectionIdx]
+           b) TFLite-transposed format: [1, detections, features]
+              → output[0][detectionIdx][4+classIdx]
+           Auto-detected by comparing dim sizes to (4+numClasses=47).
+           For each detection, the class with the highest confidence
+           above 0.5 is returned.
+
+     SPEED LIMIT EXTRACTION:
+        extractSpeedLimit("speed_limit_60") → 60.0 (km/h)
+        extractSpeedLimit("end_speed_limit_80") → 0.0  (signals "clear limit")
+        extractSpeedLimit("end_all_limits")     → 0.0  (signals "clear limit")
+        extractSpeedLimit("stop")               → null (not a speed sign)
+        The trip screen interprets 0 as "clear the speed limit".
+
+     THROTTLING:
+        Camera frames are processed at ~0.67 FPS (every 1500ms) to balance
+        detection frequency with CPU/battery usage. The camera runs at
+        low resolution since no live preview is shown.
+
+
+6.5  RECOMMENDATION ENGINE
+     File: backend/app/api/v1/reports.py
+
+     PURPOSE: Generate actionable driving improvement suggestions based
+     on trip event patterns.
+
+     ALGORITHM (rule-based):
+        - Count occurrences of each event type in the trip
+        - Apply rules:
+          * > 3 hard_brake events → "Try to anticipate stops earlier to
+            reduce hard braking events."
+          * > 3 harsh_accel events → "Accelerate more gradually for better
+            fuel efficiency and safety."
+          * > 5 overspeed events → "Pay closer attention to speed limit
+            signs and maintain safe speeds."
+          * > 2 unsafe_curve events → "Reduce speed before entering curves
+            for safer cornering."
+          * No issues → "Great driving! Keep up the safe driving habits."
+
+
+6.6  JWT AUTHENTICATION
+     Files: backend/app/api/v1/auth.py, backend/app/core/dependencies.py
+
+     PASSWORD HASHING:
+        - Algorithm: PBKDF2-SHA256 (via passlib)
+        - Password truncated to 72 characters before hashing
+        - Stored as hash in database
+
+     TOKEN GENERATION:
+        - Payload: {sub: user_id, exp: now + 24 hours}
+        - Signed with HS256 algorithm using JWT_SECRET_KEY
+        - Returned as Bearer token
+
+     TOKEN VERIFICATION (on every protected endpoint):
+        1. Extract token from Authorization: Bearer <token> header
+        2. Decode and verify JWT signature
+        3. Extract user_id from "sub" claim
+        4. Look up User in database
+        5. Return User object for use in endpoint logic
+        6. If any step fails → 401 Unauthorized
+
+
+6.7  EXPONENTIAL BACKOFF RETRY
+     File: mobile/lib/services/api_service.dart
+
+     PURPOSE: Handle transient network failures gracefully.
+
+     ALGORITHM:
+        - On HTTP error, classify as transient if:
+          * Connection timeout, send timeout, receive timeout, or
+            connection error
+          * HTTP status: 408, 429, or 5xx
+        - If transient and attempt < maxRetries (1):
+          * Wait: 300ms × 2^attempt
+          * Retry the request
+        - Auth and registration requests are excluded from retry (no_retry)
+        - On 401 response: clear all stored credentials
+
+
+================================================================================
+7. DEPLOYMENT & DEVOPS
+================================================================================
+
+    docker-compose.yml
+        - PostgreSQL 14 Alpine with health checks
+        - Backend service built from Dockerfile
+        - Backend depends on healthy PostgreSQL
+        - Environment: DATABASE_URL, JWT_SECRET_KEY, etc.
+        - Backend volume-mounts source for live reload
+
+    Dockerfile (backend/)
+        - Base: python:3.10-slim
+        - Installs gcc, postgresql-client
+        - Copies requirements.txt and installs dependencies
+        - Runs: uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
+
+    render.yaml — Configuration for Render.com deployment
+    railway.json — Configuration for Railway.app deployment
+    start_backend.sh / start_backend.bat — Quick-start scripts
+
+
+================================================================================
+8. KEY DEPENDENCIES
+================================================================================
+
+    BACKEND (requirements.txt):
+        fastapi, uvicorn, sqlalchemy, asyncpg, aiosqlite, alembic,
+        pydantic, pydantic-settings, passlib, python-jose, python-multipart,
+        python-dotenv, pillow, numpy, matplotlib, plotly, pytest,
+        pytest-asyncio, httpx
+
+    MOBILE (pubspec.yaml):
+        flutter, geolocator, sensors_plus, camera, tflite_flutter,
+        just_audio, vibration, dio, http, provider, riverpod,
+        shared_preferences, flutter_secure_storage, sqflite,
+        image, intl, google_maps_flutter, flutter_map
+
+
+================================================================================
+9. COMPLETE FILE LIST
+================================================================================
+
+    backend/
+    ├── main.py                          Entry point (Uvicorn runner)
+    ├── Dockerfile                       Docker image definition
+    ├── requirements.txt                 Python dependencies
+    ├── pytest.ini                       Test configuration
+    ├── alembic.ini                      Database migration config
+    ├── alembic/                         Migration scripts
+    ├── app/
+    │   ├── __init__.py
+    │   ├── main.py                      FastAPI app definition
+    │   ├── api/
+    │   │   ├── __init__.py
+    │   │   └── v1/
+    │   │       ├── __init__.py
+    │   │       ├── auth.py              Register + Login endpoints
+    │   │       ├── trips.py             Trip CRUD endpoints
+    │   │       ├── reports.py           Report + Analytics endpoints
+    │   │       └── users.py             Profile endpoint
+    │   ├── core/
+    │   │   ├── __init__.py
+    │   │   ├── config.py                App configuration
+    │   │   ├── database.py              Async DB engine + session
+    │   │   └── dependencies.py          JWT auth dependency
+    │   ├── models/
+    │   │   ├── __init__.py
+    │   │   ├── user.py                  User ORM model
+    │   │   └── trip.py                  Trip + Event + Sign models
+    │   └── schemas/
+    │       ├── __init__.py
+    │       ├── user.py                  User Pydantic schemas
+    │       └── trip.py                  Trip Pydantic schemas
+    ├── ml/
+    │   └── scripts/
+    │       └── download_sign_model.py   Model download script
+    └── tests/
+        ├── __init__.py
+        ├── test_auth.py                 Auth endpoint tests
+        └── test_trips.py               Trip endpoint tests
+
+    mobile/
+    └── lib/
+        ├── main.dart                    App entry point
+        ├── config/
+        │   └── api_config.dart          API URL + endpoint config
+        ├── providers/
+        │   ├── auth_provider.dart       Auth state management
+        │   └── trip_provider.dart       Trip state management
+        ├── services/
+        │   ├── ahrs_service.dart        Madgwick AHRS algorithm
+        │   ├── alert_service.dart       Unsafe event detection
+        │   ├── api_service.dart         HTTP client (Dio)
+        │   ├── camera_service.dart      Camera management
+        │   ├── ekf_service.dart         Extended Kalman Filter
+        │   ├── ml_service.dart          TFLite sign recognition
+        │   ├── sensor_service.dart      Raw sensor collection
+        │   ├── settings_service.dart    User preferences
+        │   ├── storage_service.dart     Secure token storage
+        │   └── trip_logger_service.dart Trip data aggregation
+        └── screens/
+            ├── auth/
+            │   ├── login_screen.dart    Login screen
+            │   └── register_screen.dart Registration screen
+            ├── home/
+            │   └── home_screen.dart     Bottom nav (Drive/Trips/Settings)
+            ├── trip/
+            │   ├── trip_active_screen.dart  Active driving screen
+            │   └── trip_report_screen.dart  Post-trip report
+            ├── trips/
+            │   └── trips_list_screen.dart   Trip history list
+            └── settings/
+                └── settings_screen.dart     Settings & thresholds
+
+
+================================================================================

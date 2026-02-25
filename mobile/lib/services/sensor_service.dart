@@ -37,7 +37,7 @@ class SensorData {
 }
 
 class SensorService {
-  StreamSubscription<AccelerometerEvent>? _accelSubscription;
+  StreamSubscription<UserAccelerometerEvent>? _accelSubscription;
   StreamSubscription<GyroscopeEvent>? _gyroSubscription;
   StreamSubscription<MagnetometerEvent>? _magSubscription;
   StreamSubscription<Position>? _gpsSubscription;
@@ -46,7 +46,7 @@ class SensorService {
   final StreamController<SensorData> _sensorController = StreamController<SensorData>.broadcast();
   Stream<SensorData> get sensorStream => _sensorController.stream;
   
-  AccelerometerEvent? _lastAccel;
+  UserAccelerometerEvent? _lastAccel;
   GyroscopeEvent? _lastGyro;
   MagnetometerEvent? _lastMag;
   Position? _lastPosition;
@@ -83,7 +83,7 @@ class SensorService {
 
     // Start accelerometer
     try {
-      _accelSubscription = accelerometerEventStream().listen((event) {
+      _accelSubscription = userAccelerometerEventStream().listen((event) {
         _lastAccel = event;
       });
     } catch (e) {
@@ -111,9 +111,9 @@ class SensorService {
     // Start GPS
     _gpsSubscription = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 5, // meters
-      ),
+      accuracy: LocationAccuracy.bestForNavigation,
+      distanceFilter: 2, // meters — more frequent updates
+    ),
     ).listen((position) {
       _lastPosition = position;
     });

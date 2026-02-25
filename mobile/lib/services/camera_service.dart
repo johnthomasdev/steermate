@@ -16,6 +16,14 @@ class CameraService {
 
   Future<bool> initialize() async {
     try {
+      // Dispose any previous controller first to avoid camera-in-use errors.
+      if (_controller != null) {
+        try {
+          await _controller!.dispose();
+        } catch (_) {}
+        _controller = null;
+      }
+
       final cameras = await availableCameras();
       if (cameras.isEmpty) return false;
 
@@ -27,7 +35,7 @@ class CameraService {
 
       _controller = CameraController(
         camera,
-        ResolutionPreset.medium, // Balance quality and performance
+        ResolutionPreset.low, // Low resolution — we only need classification
         enableAudio: false,
         imageFormatGroup: ImageFormatGroup.yuv420,
       );
@@ -39,6 +47,7 @@ class CameraService {
       return true;
     } catch (e) {
       print('Camera initialization failed: $e');
+      _isInitialized = false;
       return false;
     }
   }
@@ -52,9 +61,10 @@ class CameraService {
       if (!_isStreaming) return;
       if (_isProcessing) return;
 
-      // Throttle inference to ~2 FPS.
+      // Throttle inference — process one frame every ~1.5 seconds to avoid
+      // overwhelming the main thread and causing GC-dropped buffers.
       final now = DateTime.now();
-      if (now.difference(_lastInference).inMilliseconds < 450) return;
+      if (now.difference(_lastInference).inMilliseconds < 1500) return;
 
       _isProcessing = true;
       _lastInference = now;
@@ -82,9 +92,10 @@ class CameraService {
   }
 
   void dispose() {
-    // Intentionally not awaiting in dispose
     _isStreaming = false;
-    _controller?.dispose();
+    try {
+      _controller?.dispose();
+    } catch (_) {}
     _controller = null;
     _isInitialized = false;
   }
